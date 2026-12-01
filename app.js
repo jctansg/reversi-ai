@@ -44,12 +44,22 @@ const W=[
   120,-24, 20,  8,  8, 20,-24,120
 ];
 
+/** Opponent colour of `c`. @param {string} c - 'white' or 'black' @returns {string} */
 function other(c){ return c==='white'?'black':'white'; }
+/** @param {number} x @param {number} y @returns {boolean} whether (x,y) is inside the N×N board */
 function onBoard(x,y){ return x>=0&&x<N&&y>=0&&y<N; }
+/** Algebraic name of square index (e.g. 27 → 'd4'). @param {number} i @returns {string} */
 function squareName(i){ return FILES[i%N]+(N-((i/N)|0)); }
+/** Inverse of squareName. @param {string} s - e.g. 'd4' @returns {number} square index */
 function squareIndex(s){ return (N-Number(s[1]))*N+FILES.indexOf(s[0]); }
+/** @param {string} c @returns {string} translated colour name */
 function colorName(c){ return c==='white'?t('color.white'):t('color.black'); }
 
+/**
+ * Fresh game state: empty board with the standard centre 2×2
+ * (black on d5/e4, white on d4/e5), black to move, no passes yet.
+ * @returns {{cells:(string|null)[],turn:string,passes:number}}
+ */
 function initialState(){
   const cells=new Array(N*N).fill(null);
   cells[3*N+3]='black';   /* d5 */
@@ -59,8 +69,14 @@ function initialState(){
   return {cells:cells,turn:'black',passes:0};
 }
 
-/* discs of the opponent that a disc of `color` on square i would trap */
-/* A direction counts only when opponent discs end at one of your own discs. */
+/**
+ * Indices of the opponent discs a disc of `color` on square i would trap.
+ * A direction counts only when opponent discs end at one of your own discs.
+ * @param {(string|null)[]} cells - flat N*N board array
+ * @param {number} i - candidate square index
+ * @param {string} color - 'white' or 'black'
+ * @returns {number[]} square indices that would flip (empty if illegal/occupied)
+ */
 function flipsFor(cells,i,color){
   if(cells[i]) return [];
   const out=[];
@@ -83,6 +99,11 @@ function flipsFor(cells,i,color){
   return out;
 }
 
+/**
+ * All legal moves for the side to move.
+ * @param {{cells:(string|null)[],turn:string}} st
+ * @returns {{to:number,flips:number[]}[]} one entry per legal destination
+ */
 function legalMoves(st){
   const out=[];
   for(let i=0;i<N*N;i++){
@@ -92,12 +113,21 @@ function legalMoves(st){
   return out;
 }
 
-/* applyMove returns an undo closure so search can restore discs and turn. */
+/**
+ * Mutates st: places mover's disc, flips trapped discs, passes the turn.
+ * @param {{cells:(string|null)[],turn:string}} st
+ * @param {{to:number,flips:number[]}} mv - from legalMoves()
+ * @returns {function():void} undo closure restoring cells and turn (used by search & undo)
+ */
 function applyMove(st,mv){
   const mover=st.turn;
   st.cells[mv.to]=mover;
   for(let k=0;k<mv.flips.length;k++) st.cells[mv.flips[k]]=mover;
   st.turn=other(mover);
+  /**
+   * Restore the board and turn to before applyMove ran.
+   * @returns {void}
+   */
   return function undo(){
     st.cells[mv.to]=null;
     for(let k=0;k<mv.flips.length;k++) st.cells[mv.flips[k]]=other(mover);
@@ -105,6 +135,11 @@ function applyMove(st,mv){
   };
 }
 
+/**
+ * Disc counts for both colours plus empty squares.
+ * @param {{cells:(string|null)[]}} st
+ * @returns {{white:number,black:number,empty:number}}
+ */
 function counts(st){
   let w=0,b=0,e=0;
   for(let i=0;i<N*N;i++){
@@ -116,6 +151,12 @@ function counts(st){
   return {white:w,black:b,empty:e};
 }
 
+/**
+ * Whether `color` has at least one legal move; temporarily swaps st.turn.
+ * @param {{cells:(string|null)[],turn:string}} st
+ * @param {string} color - 'white' or 'black'
+ * @returns {boolean}
+ */
 function hasMoveFor(st,color){
   const save=st.turn;
   st.turn=color;
@@ -124,11 +165,22 @@ function hasMoveFor(st,color){
   return any;
 }
 
+/**
+ * Compact move label for logs/prompts, e.g. 'd3' or 'd3+4'.
+ * @param {{to:number,flips:number[]}} mv
+ * @returns {string}
+ */
 function moveText(mv){
   return squareName(mv.to)+(mv.flips.length>1?'+'+mv.flips.length:'');
 }
 
-/* ---- evaluation & search (built-in engine) ---- */
+/**
+ * Static board evaluation from the side to move's perspective:
+ * positional table values plus a disc-count term that grows as
+ * the board fills (disc margin is decisive endgame).
+ * @param {{cells:(string|null)[],turn:string}} st
+ * @returns {number} higher is better for st.turn
+ */
 function evaluate(st){
   const c=counts(st);
   let score=0;
@@ -143,6 +195,18 @@ function evaluate(st){
   return st.turn==='white' ? score : -score;
 }
 
+/**
+ * Negamax with alpha-beta pruning and pass handling.
+ * Passes cost no depth; game-over returns the disc-margin score.
+ * Aborts early (returns a heuristic eval) once ctx.deadline passes —
+ * checked every 64 nodes to keep the overhead negligible.
+ * @param {{cells:(string|null)[],turn:string}} st
+ * @param {number} depth - plies remaining
+ * @param {number} alpha @param {number} beta
+ * @param {{nodes:number,stop:boolean,deadline:number}} ctx - shared search context
+ * @param {number} ply - current ply (unused by logic, kept for debugging)
+ * @returns {number} score from st.turn's perspective
+ */
 function negamax(st,depth,alpha,beta,ctx,ply){
   ctx.nodes++;
   if((ctx.nodes&63)===0 && performance.now()>ctx.deadline){ ctx.stop=true; return evaluate(st); }
@@ -176,6 +240,14 @@ function negamax(st,depth,alpha,beta,ctx,ply){
   return best;
 }
 
+/**
+ * Iterative-deepening search for the built-in engine.
+ * Re-searches root moves at increasing depths until budgetMs elapses;
+ * root moves are tried in a heuristic order (more flips, worse squares first).
+ * @param {{cells:(string|null)[],turn:string}} st
+ * @param {number} [budgetMs=700] - wall-clock budget
+ * @returns {{to:number,flips:number[]}|null} best root move, or null if none
+ */
 function searchMove(st,budgetMs){
   const rootMoves=legalMoves(st);
   if(!rootMoves.length) return null;
@@ -203,21 +275,33 @@ function searchMove(st,budgetMs){
 /* ------------------------------------------------------------------ *
  * Config (same conventions as the other aikit tools)
  * ------------------------------------------------------------------ */
+/** @param {string} s - CSS selector @param {ParentNode} [r=document] - scope @returns {Element|null} first match */
 const $=(s,r)=>(r||document).querySelector(s);
+/** @param {string} s - CSS selector @param {ParentNode} [r=document] - scope @returns {Element[]} all matches */
 const $$=(s,r)=>Array.from((r||document).querySelectorAll(s));
+/** Escape a string for safe insertion into HTML text/attributes. @param {*} s @returns {string} */
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+/** @param {number} ms @returns {Promise<void>} resolves after ms milliseconds */
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
 const LS_KEY='reversi-ai';
 const DEFAULT_CFG={baseUrl:'',apiKey:'',model:'',temperature:0.3,undoAi:false};
 const S={cfg:Object.assign({},DEFAULT_CFG)};
 
+/** Persist S.cfg to localStorage; silently ignored when storage is unavailable. @returns {void} */
 function saveCfg(){ try{ localStorage.setItem(LS_KEY,JSON.stringify({cfg:S.cfg})); }catch(e){} }
+/** Load saved config into S.cfg, merged over DEFAULT_CFG. Corrupt/missing data is ignored. @returns {void} */
 function loadCfg(){
   let d=null;
   try{ d=JSON.parse(localStorage.getItem(LS_KEY)||'null'); }catch(e){ d=null; }
   if(d && d.cfg) S.cfg=Object.assign({},DEFAULT_CFG,d.cfg);
 }
+/**
+ * Whether the configured endpoint can drive the model opponent:
+ * needs base URL + model id, and either an API key or a non-OpenAI
+ * endpoint (OpenAI's hosted API always requires a key).
+ * @returns {boolean}
+ */
 function modelReady(){
   /* Custom endpoints may be keyless; OpenAI's hosted API requires a key. */
   const c=S.cfg;
@@ -225,6 +309,13 @@ function modelReady(){
   if(c.apiKey && c.apiKey.trim()) return true;
   return !/api\.openai\.com/i.test(c.baseUrl);
 }
+/**
+ * Normalize a user-entered base URL into a chat-completions endpoint:
+ * strips whitespace/trailing slashes and appends /chat/completions
+ * (or /v1/chat/completions) unless already present.
+ * @param {string} raw
+ * @returns {string} resolved URL, or '' for empty input
+ */
 function resolveEndpoint(raw){
   let u=String(raw||'').trim().replace(/\s+/g,'');
   if(!u) return '';
@@ -233,12 +324,23 @@ function resolveEndpoint(raw){
   if(/\/v\d+[a-z0-9]*$/i.test(u)) return u+'/chat/completions';
   return u+'/v1/chat/completions';
 }
+/** @returns {string} URL of the endpoint's /models listing (for the model picker) */
 function modelsEndpoint(){ return resolveEndpoint(S.cfg.baseUrl).replace(/\/chat\/completions$/i,'')+'/models'; }
+/**
+ * Headers for API calls: JSON content type plus Bearer auth when a key is set.
+ * @param {{apiKey?:string}} cfg
+ * @returns {Object<string,string>}
+ */
 function authHeaders(cfg){
   const h={'Content-Type':'application/json'};
   if(cfg.apiKey && cfg.apiKey.trim()) h.Authorization='Bearer '+cfg.apiKey.trim();
   return h;
 }
+/**
+ * Turn a fetch failure into a localized, user-readable message.
+ * @param {*} err - fetch rejection or Error with .status
+ * @returns {string}
+ */
 function describeFetchError(err){
   if(err && err.name==='AbortError') return t('err.timeout');
   if(err && err.status) return err.message;
@@ -246,6 +348,14 @@ function describeFetchError(err){
   return (err && err.message) || t('err.generic');
 }
 
+/**
+ * POST a chat-completions request to the configured endpoint.
+ * Aborts after 25s; throws localized Error on network/HTTP/JSON failures.
+ * @param {{role:string,content:string}[]} messages
+ * @param {{temperature?:number,maxTokens?:number}} [opts]
+ * @returns {Promise<string>} assistant reply text
+ * @throws {Error} with a translated message when the request fails
+ */
 async function chat(messages,opts){
   opts=opts||{};
   const url=resolveEndpoint(S.cfg.baseUrl);
@@ -310,11 +420,17 @@ const G={
 let aiTimer=null;
 const discCache=new Array(N*N).fill(null);
 
+/** @param {number} i - square index @returns {{x:number,y:number}} board coordinates */
 function disp(i){ return {x:i%N,y:(i/N)|0}; }
 
 /* ------------------------------------------------------------------ *
  * Board furniture
  * ------------------------------------------------------------------ */
+/**
+ * Build the 8×8 grid of .sq cells (plus rank/file coordinates)
+ * inside #squares and repaint the initial position.
+ * @returns {void}
+ */
 function drawSquares(){
   $('#board').style.setProperty('--n',String(N));
   const host=$('#squares');
@@ -332,8 +448,14 @@ function drawSquares(){
   renderPieces();
 }
 
+/** Drop all cached disc elements; called after the grid is rebuilt. @returns {void} */
 function parseCacheClear(){ for(let i=0;i<N*N;i++) discCache[i]=null; }
 
+/**
+ * Sync DOM disc elements with st.cells, reusing cached elements:
+ * adds discs where needed, flips on colour change, removes empties.
+ * @returns {void}
+ */
 function renderPieces(){
   const cells=$('#squares').children;
   const st=G.st;
@@ -358,6 +480,11 @@ function renderPieces(){
   }
 }
 
+/**
+ * Repaint the last-move marker and legal-move dots.
+ * Legal hints are only shown on the human's turn while the game runs.
+ * @returns {void}
+ */
 function renderHints(){
   const shade=[];
   if(G.started && G.last>=0){
@@ -380,6 +507,11 @@ function renderHints(){
   $('#hints').innerHTML=hints.join('');
 }
 
+/**
+ * Repaint turn chip, score bar, hint line, AI thought panel,
+ * and the undo button's enabled state from G.
+ * @returns {void}
+ */
 function renderStatus(){
   const dot=$('#turnDot'), chip=$('#turnChip'), sub=$('#turnSub');
   const c=counts(G.st);
@@ -428,8 +560,13 @@ function renderStatus(){
   $('#undoBtn').disabled=!G.moves.length || G.thinking;
 }
 
+/** Move-log glyph per colour. @param {string} c @returns {string} */
 function glyph(c){ return c==='white'?'◉':'●'; }
 
+/**
+ * Rebuild the move list as two-column rows and scroll it to the bottom.
+ * @returns {void}
+ */
 function renderLog(){
   const list=$('#moveList');
   if(!G.moves.length){
@@ -450,6 +587,7 @@ function renderLog(){
   $('#moveCount').textContent=G.moves.length;
 }
 
+/** Repaint everything: discs, hints, status panel, and move log. @returns {void} */
 function renderAll(){
   renderPieces();
   renderHints();
@@ -460,6 +598,12 @@ function renderAll(){
 /* ------------------------------------------------------------------ *
  * Moves
  * ------------------------------------------------------------------ */
+/**
+ * Briefly mark square i as an invalid tap (shake/highlight CSS class).
+ * The forced reflow restarts the CSS animation on repeat clicks.
+ * @param {number} i - square index
+ * @returns {void}
+ */
 function flashBad(i){
   const sq=$('#squares').children[i];
   if(!sq) return;
@@ -469,6 +613,13 @@ function flashBad(i){
   setTimeout(function(){ sq.classList.remove('bad'); },400);
 }
 
+/**
+ * Handle a human tap on square i: validate and commit the move,
+ * or flash/toast on an illegal attempt. No-op unless it is the
+ * player's turn with the game running.
+ * @param {number} i - square index
+ * @returns {void}
+ */
 function attemptPlace(i){
   if(!G.started || G.over || G.thinking || G.st.turn!==G.player) return;
   if(G.st.cells[i]){ toast(t('toast.taken')); flashBad(i); return; }
@@ -482,6 +633,12 @@ function attemptPlace(i){
   commitMove(mv);
 }
 
+/**
+ * Apply a move to the board and log it (with an undo closure),
+ * then advance the turn — passing or ending the game if needed.
+ * @param {{to:number,flips:number[]}} mv
+ * @returns {void}
+ */
 function commitMove(mv){
   const st=G.st;
   const color=st.turn;
@@ -498,6 +655,12 @@ function commitMove(mv){
   finishTurn();
 }
 
+/**
+ * Record a pass for the side to move and hand the turn over.
+ * The game ends only when the new side also has no legal move —
+ * a single pass never ends it.
+ * @returns {void}
+ */
 function passTurn(){
   const st=G.st, who=st.turn, prev=st.turn;
   /* Consecutive passes end the game only after checking the new side too. */
@@ -514,6 +677,11 @@ function passTurn(){
   maybeAI();
 }
 
+/**
+ * Advance after a move: pass if the new side has no legal move,
+ * end the game if neither side can move, otherwise maybe trigger AI.
+ * @returns {void}
+ */
 function finishTurn(){
   const st=G.st;
   if(!legalMoves(st).length){
@@ -525,6 +693,11 @@ function finishTurn(){
   maybeAI();
 }
 
+/**
+ * Close out the game: determine the winner by disc count,
+ * repaint, and show the end-game dialog.
+ * @returns {void}
+ */
 function endGame(){
   G.over=true;
   G.thinking=false;
@@ -551,6 +724,11 @@ function endGame(){
 /* ------------------------------------------------------------------ *
  * Pointer input
  * ------------------------------------------------------------------ */
+/**
+ * Convert a pointer event position to a clamped board square index.
+ * @param {PointerEvent|MouseEvent} ev
+ * @returns {number} square index (y*N+x)
+ */
 function boardPoint(ev){
   const r=$('#board').getBoundingClientRect();
   let x=Math.floor((ev.clientX-r.left)/r.width*N);
@@ -560,6 +738,12 @@ function boardPoint(ev){
   return y*N+x;
 }
 
+/**
+ * Board click handler: gates on game state, then attempts the move.
+ * Right-clicks are ignored; taps before start or during AI turns toast instead.
+ * @param {PointerEvent|MouseEvent} ev
+ * @returns {void}
+ */
 function boardTap(ev){
   if(ev.button!=null && ev.button>0) return;
   if(!G.started){ return; }
@@ -574,6 +758,11 @@ function boardTap(ev){
 /* ------------------------------------------------------------------ *
  * AI
  * ------------------------------------------------------------------ */
+/**
+ * Schedule an AI move ~420ms after the turn passes to the AI.
+ * Cancels any pending timer first so double calls don't stack.
+ * @returns {void}
+ */
 function maybeAI(){
   if(!G.started || G.over || G.thinking) return;
   if(G.st.turn===G.player) return;
@@ -581,6 +770,14 @@ function maybeAI(){
   aiTimer=setTimeout(function(){ aiMove(); },420);
 }
 
+/**
+ * Produce and commit the AI's move. Uses the configured model when
+ * ready (falling back to the built-in engine on failure), otherwise
+ * the engine directly; the chosen move is re-validated against the
+ * legal list before being applied. Pads fast replies to ~560ms so
+ * the opponent feels deliberate.
+ * @returns {Promise<void>}
+ */
 async function aiMove(){
   if(!G.started || G.over || G.thinking || G.st.turn===G.player) return;
   let legal=legalMoves(G.st);
@@ -645,6 +842,11 @@ const AI_SYSTEM=[
   'Reply with one JSON object and nothing else: {"move":"<square>","thought":"<12 words at most>"}'
 ].join('\n');
 
+/**
+ * Render the board as ASCII (W/B/.) for the model prompt.
+ * @param {{cells:(string|null)[]}} st
+ * @returns {string}
+ */
 function boardText(st){
   const rows=['   +-----------------+'];
   for(let y=0;y<N;y++){
@@ -660,6 +862,12 @@ function boardText(st){
   return rows.join('\n');
 }
 
+/**
+ * Build the user prompt: side to move, ASCII position, disc counts,
+ * recent moves, and the verbatim legal-move list.
+ * @param {{to:number,flips:number[]}[]} legal
+ * @returns {string}
+ */
 function aiPrompt(legal){
   const mine=G.st.turn;
   const c=counts(G.st);
@@ -682,6 +890,13 @@ function aiPrompt(legal){
   ].join('\n');
 }
 
+/**
+ * Extract {move, thought} from a model reply: strips markdown fences,
+ * prefers balanced-brace JSON parsing, falls back to a regex square
+ * match for non-JSON answers. thought is capped at 180 chars.
+ * @param {string} raw - raw model reply text
+ * @returns {{move:string,thought:string}}
+ */
 function parseMoveReply(raw){
   const s=String(raw||'').replace(/```(?:json)?/gi,'');
   let obj=null;
@@ -703,6 +918,13 @@ function parseMoveReply(raw){
   return {move:String(move||''),thought:String(thought||'').slice(0,180)};
 }
 
+/**
+ * Match a model-proposed square string ('d3', with or without
+ * decoration) against the legal move list.
+ * @param {string} str
+ * @param {{to:number,flips:number[]}[]} legal
+ * @returns {{to:number,flips:number[]}|null}
+ */
 function matchLegal(str,legal){
   const s=String(str||'').toLowerCase().replace(/\s+/g,'');
   const m=s.match(/[a-h][1-8]/);
@@ -712,6 +934,13 @@ function matchLegal(str,legal){
   return hit.length ? hit[0] : null;
 }
 
+/**
+ * Ask the model for a move, up to 3 attempts. Illegal answers are
+ * recorded in G.note, appended to the message history, and the model
+ * is re-asked. Returns null when every attempt fails.
+ * @param {{to:number,flips:number[]}[]} legal
+ * @returns {Promise<{mv:{to:number,flips:number[]},thought:string}|null>}
+ */
 async function requestModelMove(legal){
   const msgs=[
     {role:'system',content:AI_SYSTEM+AI_LANG_NOTE},
@@ -735,6 +964,11 @@ async function requestModelMove(legal){
 /* ------------------------------------------------------------------ *
  * New game / undo
  * ------------------------------------------------------------------ */
+/**
+ * Reset the mutable game state to a fresh initial board
+ * (used by both "new game" and "back to start").
+ * @returns {void}
+ */
 function resetBoardState(){
   clearTimeout(aiTimer);
   G.st=initialState();
@@ -748,6 +982,10 @@ function resetBoardState(){
   $('#endDialog').hidden=true;
 }
 
+/**
+ * Return to the colour-selection screen: fresh board, start overlay shown.
+ * @returns {void}
+ */
 function resetToStart(){
   resetBoardState();
   G.started=false;
@@ -757,6 +995,12 @@ function resetToStart(){
   renderAll();
 }
 
+/**
+ * Begin a game with the player as `side` ('black'|'white');
+ * the AI plays the other colour and opens if needed.
+ * @param {string} side
+ * @returns {void}
+ */
 function startGame(side){
   resetBoardState();
   G.player=side;
@@ -768,6 +1012,12 @@ function startGame(side){
   if(G.st.turn!==G.player) maybeAI();
 }
 
+/**
+ * Take back moves via their stored undo closures. With undoAi off,
+ * rewinds a whole round (player + AI); with it on, steps back one
+ * ply at a time and lets the AI re-think if the turn returns to it.
+ * @returns {void}
+ */
 function undo(){
   if(!G.started || G.thinking || !G.moves.length) return;
   clearTimeout(aiTimer);
@@ -797,6 +1047,12 @@ function undo(){
  * Toast & settings
  * ------------------------------------------------------------------ */
 let toastTimer=null;
+/**
+ * Show a transient toast message; each call replaces and resets the timer.
+ * @param {string} msg - text (plain textContent, not HTML)
+ * @param {number} [ms=2800] - visible duration
+ * @returns {void}
+ */
 function toast(msg,ms){
   const el=$('#toast');
   el.textContent=msg;
@@ -805,6 +1061,11 @@ function toast(msg,ms){
   toastTimer=setTimeout(function(){ el.classList.remove('show'); },ms||2800);
 }
 
+/**
+ * Update the status pill, AI badge/line, and settings-button visibility
+ * to reflect whether a model endpoint is configured.
+ * @returns {void}
+ */
 function syncAiLabels(){
   const ready=modelReady();
   const name=ready ? String(S.cfg.model||'AI') : t('status.local');
@@ -819,6 +1080,7 @@ function syncAiLabels(){
     : t('ai.lineLocal');
 }
 
+/** Populate the settings sheet from S.cfg and show it. @returns {void} */
 function openSettings(){
   $('#cfgUrl').value=S.cfg.baseUrl||'';
   $('#cfgKey').value=S.cfg.apiKey||'';
@@ -835,8 +1097,14 @@ function openSettings(){
   $('#toggleKey').textContent=t('settings.show');
   $('#settingsSheet').hidden=false;
 }
+/** Hide the settings sheet. @returns {void} */
 function closeSettings(){ $('#settingsSheet').hidden=true; }
 
+/**
+ * Read the settings form into S.cfg, persist it, refresh labels,
+ * close the sheet, and toast whether the model or local engine will play.
+ * @returns {void}
+ */
 function saveSettings(){
   S.cfg={
     baseUrl:$('#cfgUrl').value.trim()||DEFAULT_CFG.baseUrl,
@@ -851,6 +1119,12 @@ function saveSettings(){
   toast(modelReady() ? t('toast.savedAI',{model:S.cfg.model}) : t('toast.savedLocal'));
 }
 
+/**
+ * Ping the configured endpoint with a trivial prompt and show the
+ * result in the settings sheet. Temporarily swaps S.cfg with the
+ * form's values so unsaved edits are tested.
+ * @returns {Promise<void>}
+ */
 async function testConnection(){
   const btn=$('#testConn'), out=$('#testResult');
   const cfg={baseUrl:$('#cfgUrl').value.trim(),apiKey:$('#cfgKey').value,model:$('#cfgModel').value.trim(),temperature:0.2};
@@ -877,6 +1151,11 @@ async function testConnection(){
   }
 }
 
+/**
+ * Fetch the endpoint's model list and render clickable chips that
+ * fill the model field. Capped at 60 models.
+ * @returns {Promise<void>}
+ */
 async function fetchModels(){
   const btn=$('#fetchModels'), box=$('#modelChips');
   btn.disabled=true;
@@ -899,6 +1178,11 @@ async function fetchModels(){
 /* ------------------------------------------------------------------ *
  * Wiring & boot
  * ------------------------------------------------------------------ */
+/**
+ * Bind all UI event handlers (settings sheet, board taps, dialogs,
+ * language selector, share, contact form).
+ * @returns {void}
+ */
 function wire(){
   $('#settingsBtn').onclick=openSettings;
   $('#connectBtn').onclick=openSettings;
@@ -948,6 +1232,7 @@ resetToStart();
     const langFull = langBtn.querySelector('.lang-full');
     const langCode = langBtn.querySelector('.lang-code');
     const curFile = location.pathname.split('/').pop() || 'index.html';
+    /** Mark the menu item matching the current page as selected. @returns {void} */
     const markLang = () => {
       langItems.forEach(li => {
         const on = li.dataset.value === curFile;
@@ -955,6 +1240,7 @@ resetToStart();
         if (on) { langFull.textContent = li.dataset.full; langCode.textContent = li.dataset.code; }
       });
     };
+    /** Close the language dropdown menu. @returns {void} */
     const closeLang = () => { langMenu.hidden = true; langBtn.setAttribute('aria-expanded', 'false'); };
     markLang();
     langBtn.addEventListener('click', e => {
@@ -969,6 +1255,11 @@ resetToStart();
   }
 
   /* ---------- Share ---------- */
+  /**
+   * Share the page via the Web Share API, falling back to copying
+   * the URL to the clipboard (with a toast) on older browsers.
+   * @returns {Promise<void>}
+   */
   async function sharePage(){
     const data = { title: document.title, url: location.href };
     try {
@@ -989,6 +1280,7 @@ resetToStart();
   const contactForm = document.getElementById('contactForm');
   const contactStatus = document.getElementById('contactStatus');
   const cfSend = document.getElementById('cfSend');
+  /** Hide the contact dialog. @returns {void} */
   function closeContact(){ if (contactSheet) contactSheet.hidden = true; }
   $$('[data-contact-open]').forEach(function(btn){
     btn.addEventListener('click', function(){
@@ -1006,6 +1298,11 @@ resetToStart();
   if (contactForm) contactForm.addEventListener('submit', async function(ev){
     ev.preventDefault();
     if (cfSend.disabled) return;
+    /**
+     * Show a status line inside the contact sheet.
+     * @param {string} msg
+     * @param {boolean} ok - success styling
+     */
     function status(msg, ok){
       contactStatus.hidden = false;
       contactStatus.textContent = msg;
